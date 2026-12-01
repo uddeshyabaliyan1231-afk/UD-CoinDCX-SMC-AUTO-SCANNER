@@ -1,0 +1,536 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>UD CoinDCX SMC Scanner</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:#080d18;
+  color:#e5eaf3;
+  font-family:Arial,sans-serif;
+}
+header{
+  padding:20px;
+  background:#101a2b;
+  border-bottom:1px solid #26334a;
+  display:flex;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:12px;
+}
+h1{font-size:21px;margin:0}
+small{color:#91a0b8}
+.container{padding:18px;max-width:1400px;margin:auto}
+.grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
+  gap:12px;
+}
+.card{
+  background:#111c2e;
+  border:1px solid #273650;
+  border-radius:10px;
+  padding:17px;
+}
+.metric{font-size:27px;font-weight:bold;margin-top:10px}
+.green{color:#16d69a}
+.red{color:#ff626f}
+.yellow{color:#f6c85f}
+button,input{
+  padding:12px;
+  border-radius:7px;
+  border:1px solid #34445e;
+  background:#17243a;
+  color:white;
+}
+button{cursor:pointer}
+button:hover{background:#263c5d}
+input{width:100%;margin:15px 0}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:850px}
+th,td{
+  padding:13px 10px;
+  border-bottom:1px solid #263650;
+  text-align:left;
+  font-size:13px;
+}
+th{color:#93a7c5;background:#152238}
+.badge{
+  padding:5px 9px;
+  border-radius:5px;
+  font-weight:bold;
+}
+.buy{background:#123d32;color:#36e4aa}
+.sell{background:#491e2b;color:#ff7585}
+.status-dot{
+  display:inline-block;
+  width:9px;height:9px;
+  border-radius:50%;
+  background:#ffbf47;
+  margin-right:7px;
+}
+.online{background:#20d69a}
+.section{margin-top:20px}
+.footer{padding:20px;text-align:center;color:#7e91ad}
+#toast{
+  position:fixed;
+  bottom:20px;right:20px;
+  background:#173b32;
+  padding:15px;
+  border-radius:9px;
+  display:none;
+  max-width:300px;
+  z-index:10;
+}
+</style>
+</head>
+
+<body>
+
+<header>
+  <div>
+    <h1>⚡ UD COINDCX SMC AUTO SCANNER</h1>
+    <small>Smart Money Concepts | FVG Rejection Engine</small>
+  </div>
+  <div>
+    <span class="status-dot" id="dot"></span>
+    <span id="serverStatus">Connecting...</span>
+  </div>
+</header>
+
+<div class="container">
+
+  <div class="grid">
+
+    <div class="card">
+      <small>ACTIVE PAIRS</small>
+      <div class="metric" id="totalPairs">0</div>
+    </div>
+
+    <div class="card">
+      <small>SCANNED PAIRS</small>
+      <div class="metric" id="scanned">0</div>
+    </div>
+
+    <div class="card">
+      <small>TOTAL SIGNALS</small>
+      <div class="metric" id="totalSignals">0</div>
+    </div>
+
+    <div class="card">
+      <small>BUY SIGNALS</small>
+      <div class="metric green" id="buyCount">0</div>
+    </div>
+
+    <div class="card">
+      <small>SELL SIGNALS</small>
+      <div class="metric red" id="sellCount">0</div>
+    </div>
+
+    <div class="card">
+      <small>SCAN ERRORS</small>
+      <div class="metric yellow" id="errors">0</div>
+    </div>
+
+  </div>
+
+  <div class="card section">
+    <h3>⚙️ Scanner Controls</h3>
+
+    <div>
+      <span class="status-dot" id="scanDot"></span>
+      <span id="scanStatus">Waiting for backend...</span>
+    </div>
+
+    <div class="actions">
+      <button onclick="manualScan()">🔄 Scan Now</button>
+      <button onclick="enableNotifications()">🔔 Enable Notifications</button>
+      <button onclick="enableSound()">🔊 Enable Sound</button>
+      <button onclick="testSound()">▶ Test Sound</button>
+    </div>
+
+    <p><small>Timeframe: 5 Minutes | Automatic Scan: Every 60 Seconds</small></p>
+    <p><small>Last Scan: <span id="lastScan">Not scanned</span></small></p>
+    <p><small>Next Scan: <span id="nextScan">Calculating...</span></small></p>
+    <p><small>Last Update: <span id="updated">-</span></small></p>
+    <p><small>Browser Notifications: <span id="notificationStatus">Not enabled</span></small></p>
+    <p><small>Sound: <span id="soundStatus">Not enabled</span></small></p>
+  </div>
+
+  <div class="card section">
+    <h3>🔍 Search Coin</h3>
+    <input id="search" placeholder="Search coin e.g. BTC, ETH, DOGE..."
+      oninput="renderSignals()">
+  </div>
+
+  <div class="card section">
+    <h3>📊 LIVE SMC BUY / SELL SIGNALS</h3>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>COIN</th>
+            <th>SIGNAL</th>
+            <th>ENTRY</th>
+            <th>STOP LOSS</th>
+            <th>TARGET</th>
+            <th>R:R</th>
+            <th>FVG</th>
+            <th>CONFIRMATION</th>
+            <th>TIME</th>
+          </tr>
+        </thead>
+        <tbody id="signalsTable">
+          <tr><td colspan="9">Waiting for signals...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card section">
+    <h3>📡 Backend Information</h3>
+    <p>Server: <span id="serverInfo">Checking...</span></p>
+    <p>Scanning Engine: <span id="engineInfo">Checking...</span></p>
+    <p>Exchange: CoinDCX Futures</p>
+    <p>Strategy: Liquidity Sweep + CHoCH/BOS + Displacement + FVG + Rejection</p>
+  </div>
+
+</div>
+
+<div id="toast"></div>
+
+<div class="footer">
+  UD CoinDCX SMC AUTO SCANNER | Version 1.0
+</div>
+
+<script>
+const API = "";
+
+let allSignals = [];
+let knownSignals = new Set();
+let initialized = false;
+let audioContext = null;
+let soundEnabled = false;
+
+function el(id){
+  return document.getElementById(id);
+}
+
+// AUDIO ENGINE
+
+async function enableSound(){
+  try{
+    const Audio = window.AudioContext ||
+                  window.webkitAudioContext;
+
+    if(!Audio){
+      throw new Error("Audio not supported");
+    }
+
+    if(!audioContext){
+      audioContext = new Audio();
+    }
+
+    if(audioContext.state === "suspended"){
+      await audioContext.resume();
+    }
+
+    soundEnabled = true;
+    el("soundStatus").textContent = "Enabled";
+    playSound("BUY");
+    showToast("Sound notification enabled");
+  }catch(e){
+    showToast("Sound permission failed");
+  }
+}
+
+function playSound(side){
+  if(!soundEnabled || !audioContext) return;
+
+  if(audioContext.state !== "running") return;
+
+  const frequencies =
+    side === "BUY" ? [880,1100] : [440,330];
+
+  frequencies.forEach((freq,i)=>{
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+
+    oscillator.connect(gain);
+    gain.connect(audioContext.destination);
+
+    oscillator.frequency.value = freq;
+    oscillator.type = "sine";
+
+    const start = audioContext.currentTime + i*0.22;
+
+    gain.gain.setValueAtTime(0.001,start);
+    gain.gain.exponentialRampToValueAtTime(0.3,start+0.03);
+    gain.gain.exponentialRampToValueAtTime(0.001,start+0.18);
+
+    oscillator.start(start);
+    oscillator.stop(start+0.2);
+  });
+}
+
+function testSound(){
+  if(!soundEnabled){
+    showToast("First enable sound");
+    return;
+  }
+  playSound("BUY");
+}
+
+// BROWSER NOTIFICATIONS
+
+async function enableNotifications(){
+  if(!("Notification" in window)){
+    showToast("Browser notifications not supported");
+    return;
+  }
+
+  const permission = await Notification.requestPermission();
+
+  el("notificationStatus").textContent = permission;
+
+  if(permission === "granted"){
+    new Notification("SMC Scanner",{
+      body:"Notifications successfully enabled"
+    });
+  }
+}
+
+function notifySignal(signal){
+  const side = signal.side;
+
+  playSound(side);
+
+  showToast(
+    side + " SIGNAL: " + signal.pair
+  );
+
+  if(
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ){
+    try{
+      new Notification("SMC " + side + " SIGNAL",{
+        body:
+          signal.pair +
+          "\nEntry: " + signal.entry +
+          "\nSL: " + signal.stopLoss +
+          "\nTP: " + signal.target,
+        tag: signal.id
+      });
+    }catch(e){
+      console.log("Notification error",e);
+    }
+  }
+}
+
+// TOAST
+
+function showToast(message){
+  const box = el("toast");
+
+  box.textContent = message;
+  box.style.display = "block";
+
+  setTimeout(()=>{
+    box.style.display = "none";
+  },5000);
+}
+
+// CHECK NEW SIGNALS
+
+function processSignals(list){
+  if(!initialized){
+    list.forEach(s=>knownSignals.add(s.id));
+    initialized = true;
+    return;
+  }
+
+  list.forEach(signal=>{
+    if(!knownSignals.has(signal.id)){
+      knownSignals.add(signal.id);
+      notifySignal(signal);
+    }
+  });
+
+  if(knownSignals.size > 2000){
+    knownSignals = new Set(
+      [...knownSignals].slice(-1000)
+    );
+  }
+}
+
+// LOAD STATUS
+
+async function loadStatus(){
+  try{
+    const response = await fetch(API + "/api/status");
+
+    if(!response.ok) throw new Error("Backend unavailable");
+
+    const data = await response.json();
+
+    el("serverStatus").textContent = "SERVER ONLINE";
+    el("dot").className = "status-dot online";
+
+    el("totalPairs").textContent = data.totalPairs || 0;
+    el("scanned").textContent = data.scanned || 0;
+    el("errors").textContent = data.errors || 0;
+
+    el("scanStatus").textContent =
+      data.running ? "Scanning..." : "Waiting for next scan";
+
+    el("scanDot").className =
+      data.running ? "status-dot online" : "status-dot";
+
+    el("lastScan").textContent =
+      data.lastScan
+      ? new Date(data.lastScan).toLocaleString()
+      : "Not scanned";
+
+    el("nextScan").textContent =
+      data.nextScan
+      ? new Date(data.nextScan).toLocaleTimeString()
+      : "Scan in progress";
+
+    el("updated").textContent =
+      new Date().toLocaleTimeString();
+
+    el("serverInfo").textContent = "ONLINE";
+    el("engineInfo").textContent =
+      data.running ? "ACTIVE" : "IDLE";
+
+  }catch(e){
+    el("serverStatus").textContent = "SERVER OFFLINE";
+    el("dot").className = "status-dot";
+    el("serverInfo").textContent = "OFFLINE";
+    el("engineInfo").textContent = "UNAVAILABLE";
+  }
+}
+
+// LOAD SIGNALS
+
+async function loadSignals(){
+  try{
+    const response = await fetch(API + "/api/signals");
+
+    if(!response.ok) throw new Error("Signal API error");
+
+    const data = await response.json();
+
+    allSignals = data.signals || [];
+
+    processSignals(allSignals);
+
+    const buys = allSignals.filter(s=>s.side==="BUY").length;
+    const sells = allSignals.filter(s=>s.side==="SELL").length;
+
+    el("totalSignals").textContent = data.total || 0;
+    el("buyCount").textContent = buys;
+    el("sellCount").textContent = sells;
+
+    renderSignals();
+
+  }catch(e){
+    console.error(e);
+  }
+}
+
+// RENDER TABLE
+
+function renderSignals(){
+  const search = el("search").value.toUpperCase();
+
+  const filtered = allSignals.filter(s=>
+    s.pair.toUpperCase().includes(search)
+  );
+
+  const table = el("signalsTable");
+
+  if(filtered.length === 0){
+    table.innerHTML =
+      '<tr><td colspan="9">No signals found</td></tr>';
+    return;
+  }
+
+  table.innerHTML = filtered.map(s=>`
+    <tr>
+      <td><b>${safe(s.pair)}</b></td>
+      <td>
+        <span class="badge ${s.side==="BUY"?"buy":"sell"}">
+          ${safe(s.side)}
+        </span>
+      </td>
+      <td>${safe(s.entry)}</td>
+      <td class="red">${safe(s.stopLoss)}</td>
+      <td class="green">${safe(s.target)}</td>
+      <td>${safe(s.riskReward)}</td>
+      <td>${safe(s.fvg.bottom)} - ${safe(s.fvg.top)}</td>
+      <td>${safe(s.confirmation)}</td>
+      <td>${new Date(s.createdAt).toLocaleTimeString()}</td>
+    </tr>
+  `).join("");
+}
+
+function safe(value){
+  return String(value ?? "").replace(
+    /[&<>"']/g,
+    char=>({
+      "&":"&amp;",
+      "<":"&lt;",
+      ">":"&gt;",
+      '"':"&quot;",
+      "'":"&#39;"
+    })[char]
+  );
+}
+
+// MANUAL SCAN
+
+async function manualScan(){
+  try{
+    const response = await fetch(API+"/api/scan",{
+      method:"POST"
+    });
+
+    const data = await response.json();
+
+    showToast(data.message || "Scan requested");
+
+  }catch(e){
+    showToast("Unable to start scan");
+  }
+}
+
+// REFRESH
+
+async function refresh(){
+  await Promise.all([
+    loadStatus(),
+    loadSignals()
+  ]);
+}
+
+el("notificationStatus").textContent =
+  "Notification" in window
+  ? Notification.permission
+  : "Unsupported";
+
+refresh();
+
+setInterval(refresh,5000);
+
+</script>
+
+</body>
+</html>
