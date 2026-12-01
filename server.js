@@ -4,72 +4,96 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
+const path = require("path");
 
 const app = express();
 
+const PORT = process.env.PORT || 3000;
+const SCAN_INTERVAL = 60 * 1000;
+const CONCURRENCY = 6;
+const CANDLE_RESOLUTION = "5";
+const CANDLE_DURATION = 300000;
+
+const API = "https://api.coindcx.com";
+const PUBLIC_API = "https://public.coindcx.com";
+
 app.use(cors());
 app.use(express.json());
-
-const PORT = process.env.PORT || 3000;
-const INTERVAL = 60 * 1000;
-const TIMEFRAME = "5";
-const CONCURRENCY = 4;
-
-const BASE = "https://api.coindcx.com";
-const PUBLIC = "https://public.coindcx.com";
-
-let signals = [];
-let scanStatus = {
-  running: false,
-  lastScan: null,
-  nextScan: null,
-  totalPairs: 0,
-  scanned: 0,
-  errors: 0,
-  signalCount: 0
-};
-
-let isScanning = false;
-let lastSignalKeys = new Set();
+app.use(express.static(path.join(__dirname, "public")));
 
 const http = axios.create({
-  timeout: 15000,
+  timeout: 12000,
   headers: {
-    "User-Agent": "UD-CoinDCX-SMC-Scanner/1.0"
+    "User-Agent": "UD-CoinDCX-SMC-Auto-Scanner/1.0"
   }
 });
 
-// ----------------------------------
-// HELPERS
-// ----------------------------------
+// =====================================
+// GLOBAL STATE
+// =====================================
 
-const sleep = ms =>
-  new Promise(resolve => setTimeout(resolve, ms));
+let isScanning = false;
+let scanTimer = null;
+let nextScanAt = null;
 
-function number(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
+let signals = [];
+let seenSignals = new Set();
+
+let scanStatus = {
+  running: false,
+  lastScan: null,
+  totalPairs: 0,
+  scanned: 0,
+  errors: 0,
+  signalCount: 0,
+  duration: 0,
+  message: "Starting scanner"
+};
+
+// =====================================
+// UTILITIES
+// =====================================
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function normalizeCandles(data) {
+function num(value) {
+  const result = Number(value);
+  return Number.isFinite(result) ? result : 0;
+}
+
+function average(values) {
+  if (!values.length) return 0;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function normalizeCandles(response) {
+  let data = response;
+
+  if (response && Array.isArray(response.data)) {
+    data = response.data;
+  }
+
   if (!Array.isArray(data)) return [];
 
   return data.map(c => {
-    let time = number(
-      c.time ?? c.open_time ?? c.timestamp ?? c.t
+    let time = num(
+      c.time ??
+      c.open_time ??
+      c.timestamp ??
+      c.t
     );
 
-    if (time > 0 && time < 1e12) {
-      time *= 1000;
-    }
+    if (time < 1e12) time *= 1000;
 
     return {
       time,
-      open: number(c.open ?? c.o),
-      high: number(c.high ?? c.h),
-      low: number(c.low ?? c.l),
-      close: number(c.close ?? c.c),
-      volume: number(c.volume ?? c.v)
+      open: num(c.open ?? c.o),
+      high: num(c.high ?? c.h),
+      low: num(c.low ?? c.l),
+      close: num(c.close ?? c.c),
+      volume: num(c.volume ?? c.v)
     };
   })
   .filter(c =>
@@ -77,30 +101,27 @@ function normalizeCandles(data) {
     c.open > 0 &&
     c.high > 0 &&
     c.low > 0 &&
-    c.close > 0
+    c.close > 0 &&
+    c.high >= c.low
   )
   .sort((a, b) => a.time - b.time);
 }
 
-// ----------------------------------
-// COINDCX ACTIVE FUTURES PAIRS
-// ----------------------------------
+// =====================================
+// COINDCX FUTURES PAIRS
+// =====================================
 
 async function getPairs() {
   const url =
-    BASE +
+    API +
     "/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT";
 
   const response = await http.get(url);
 
-  let data = response.data;
-
-  if (data && data.instruments) {
-    data = data.instruments;
-  }
+  const data = response.data;
 
   if (!Array.isArray(data)) {
-    throw new Error("Invalid CoinDCX instruments response");
+    throw new Error("CoinDCX pair response is invalid");
   }
 
   return [...new Set(
@@ -110,41 +131,78 @@ async function getPairs() {
       )
       .filter(pair =>
         typeof pair === "string" &&
-        pair.startsWith("B-") &&
         pair.endsWith("_USDT")
       )
   )];
 }
 
-// ----------------------------------
-// FETCH 5 MIN FUTURES CANDLES
-// ----------------------------------
+// =====================================
+// FETCH FUTURES CANDLES
+// =====================================
 
 async function getCandles(pair) {
   const now = Math.floor(Date.now() / 1000);
 
-  const from = now - (120 * 300);
-  const to = now;
+  const params = {
+    pair,
+    from: now - 120 * 300,
+    to: now,
+    resolution: CANDLE_RESOLUTION,
+    pcode: "f"
+  };
 
-  const response = await http.get(
-    PUBLIC + "/market_data/candlesticks",
-    {
-      params: {
-        pair,
-        from,
-        to,
-        resolution: TIMEFRAME,
-        pcode: "f"
+  let lastError;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await http.get(
+        PUBLIC_API + "/market_data/candlesticks",
+        { params }
+      );
+
+      if (
+        response.data &&
+        response.data.s &&
+        response.data.s !== "ok"
+      ) {
+        throw new Error("Candlestick API returned an error");
       }
-    }
-  );
 
-  return normalizeCandles(response.data);
+      return normalizeCandles(response.data);
+
+    } catch (error) {
+      lastError = error;
+
+      if (
+        error.response &&
+        error.response.status !== 429 &&
+        error.response.status < 500
+      ) {
+        break;
+      }
+
+      await sleep(attempt * 700);
+    }
+  }
+
+  throw lastError || new Error("Candle fetch failed");
 }
 
-// ----------------------------------
-// MARKET STRUCTURE
-// ----------------------------------
+// =====================================
+// CLOSED CANDLES ONLY
+// =====================================
+
+function getClosedCandles(raw) {
+  const now = Date.now();
+
+  return raw.filter(c =>
+    c.time + CANDLE_DURATION <= now
+  );
+}
+
+// =====================================
+// MARKET STRUCTURE - SWING POINTS
+// =====================================
 
 function findPivots(candles, left = 3, right = 3) {
   const highs = [];
@@ -159,11 +217,12 @@ function findPivots(candles, left = 3, right = 3) {
     let isLow = true;
 
     for (let j = 1; j <= left; j++) {
-      if (
-        candles[i].high <= candles[i-j].high ||
-        candles[i].low >= candles[i-j].low
-      ) {
-        isHigh = isHigh && false;
+      if (candles[i].high <= candles[i-j].high) {
+        isHigh = false;
+      }
+
+      if (candles[i].low >= candles[i-j].low) {
+        isLow = false;
       }
     }
 
@@ -177,52 +236,97 @@ function findPivots(candles, left = 3, right = 3) {
       }
     }
 
-    if (isHigh) highs.push({ index: i, price: candles[i].high });
-    if (isLow) lows.push({ index: i, price: candles[i].low });
+    if (isHigh) {
+      highs.push({
+        index: i,
+        price: candles[i].high
+      });
+    }
+
+    if (isLow) {
+      lows.push({
+        index: i,
+        price: candles[i].low
+      });
+    }
   }
 
   return { highs, lows };
 }
 
-// ----------------------------------
-// LIQUIDITY SWEEP
-// ----------------------------------
+// =====================================
+// HH HL / LL LH STRUCTURE
+// =====================================
 
-function findSweep(candles) {
+function getTrend(pivots) {
+  const highs = pivots.highs.slice(-2);
+  const lows = pivots.lows.slice(-2);
+
+  if (highs.length < 2 || lows.length < 2) {
+    return "UNKNOWN";
+  }
+
+  const bullish =
+    highs[1].price > highs[0].price &&
+    lows[1].price > lows[0].price;
+
+  const bearish =
+    highs[1].price < highs[0].price &&
+    lows[1].price < lows[0].price;
+
+  if (bullish) return "BULLISH";
+  if (bearish) return "BEARISH";
+
+  return "SIDEWAYS";
+}
+
+// =====================================
+// LIQUIDITY SWEEP
+// =====================================
+
+function findSweeps(candles) {
   const n = candles.length;
-  const start = Math.max(20, n - 18);
+
+  const start = Math.max(12, n - 18);
 
   let bullish = null;
   let bearish = null;
 
-  for (let i = start; i < n - 1; i++) {
-    const c = candles[i];
+  for (let i = start; i < n - 2; i++) {
     const previous = candles.slice(i - 12, i);
+    const c = candles[i];
 
-    const priorLow = Math.min(...previous.map(x => x.low));
-    const priorHigh = Math.max(...previous.map(x => x.high));
+    if (!previous.length) continue;
 
-    // Sell-side liquidity sweep
+    const previousLow = Math.min(
+      ...previous.map(x => x.low)
+    );
+
+    const previousHigh = Math.max(
+      ...previous.map(x => x.high)
+    );
+
+    // SSL sweep
     if (
-      c.low < priorLow &&
-      c.close > priorLow
+      c.low < previousLow &&
+      c.close > previousLow
     ) {
       bullish = {
         index: i,
         price: c.low,
-        level: priorLow
+        level: previousLow
       };
     }
 
-    // Buy-side liquidity sweep
+    // BSL sweep
     if (
-      c.high > priorHigh &&
-      c.close < priorHigh
+      c.high > previousHigh &&
+      c.close < previousHigh
     ) {
       bearish = {
         index: i,
         price: c.high,
-        level: priorHigh
+        level: previousHigh
       };
     }
   }
@@ -230,55 +334,127 @@ function findSweep(candles) {
   return { bullish, bearish };
 }
 
-// ----------------------------------
-// DISPLACEMENT
-// ----------------------------------
+// =====================================
+// DISPLACEMENT DETECTION
+// =====================================
 
-function isDisplacement(candles, index, direction) {
+function isDisplacement(candles, index, side) {
   if (index < 12) return false;
 
-  const c = candles[index];
+  const candle = candles[index];
 
-  const body = Math.abs(c.close - c.open);
-  const range = c.high - c.low;
+  const body = Math.abs(
+    candle.close - candle.open
+  );
+
+  const range = candle.high - candle.low;
 
   if (!range || !body) return false;
 
-  const previous = candles.slice(index - 10, index);
+  const previous = candles.slice(
+    index - 10,
+    index
+  );
 
-  const averageBody =
-    previous.reduce(
-      (sum, x) => sum + Math.abs(x.close - x.open),
-      0
-    ) / previous.length;
+  const avgBody = average(
+    previous.map(c =>
+      Math.abs(c.close - c.open)
+    )
+  );
 
-  const strongBody = body >= averageBody * 1.3;
-  const bodyRatio = body / range >= 0.60;
+  if (!avgBody) return false;
+
+  const strongBody = body >= avgBody * 1.3;
+  const bodyRatio = body / range >= 0.55;
 
   const directional =
-    direction === "BUY"
-      ? c.close > c.open
-      : c.close < c.open;
+    side === "BUY"
+      ? candle.close > candle.open
+      : candle.close < candle.open;
 
   return strongBody && bodyRatio && directional;
 }
 
-// ----------------------------------
+// =====================================
+// CHOCH / BOS
+// =====================================
+
+function findStructureBreak(
+  candles,
+  pivots,
+  sweep,
+  side
+) {
+  if (!sweep) return null;
+
+  const previousHighs = pivots.highs.filter(
+    p => p.index < sweep.index
+  );
+
+  const previousLows = pivots.lows.filter(
+    p => p.index < sweep.index
+  );
+
+  const lastHigh = previousHighs.at(-1);
+  const lastLow = previousLows.at(-1);
+
+  if (side === "BUY" && !lastHigh) return null;
+  if (side === "SELL" && !lastLow) return null;
+
+  for (
+    let i = sweep.index + 1;
+    i < candles.length - 1;
+    i++
+  ) {
+    const candle = candles[i];
+
+    if (
+      side === "BUY" &&
+      candle.close > lastHigh.price &&
+      isDisplacement(candles, i, "BUY")
+    ) {
+      return {
+        index: i,
+        level: lastHigh.price,
+        type: "BULLISH MSS/BOS"
+      };
+    }
+
+    if (
+      side === "SELL" &&
+      candle.close < lastLow.price &&
+      isDisplacement(candles, i, "SELL")
+    ) {
+      return {
+        index: i,
+        level: lastLow.price,
+        type: "BEARISH MSS/BOS"
+      };
+    }
+  }
+
+  return null;
+}
+
+// =====================================
 // FVG DETECTION
-// ----------------------------------
+// =====================================
 
-function findFVG(candles, direction, afterIndex) {
-  const n = candles.length;
-  const found = [];
+function findFVGs(candles, side, startIndex) {
+  const result = [];
 
-  for (let i = Math.max(2, afterIndex + 1); i < n - 1; i++) {
+  for (
+    let i = Math.max(2, startIndex - 1);
+    i < candles.length - 1;
+    i++
+  ) {
     const first = candles[i - 2];
     const third = candles[i];
 
-    if (direction === "BUY") {
+    if (side === "BUY") {
       if (third.low > first.high) {
-        found.push({
-          type: "BULLISH",
+        result.push({
+          type: "BULLISH FVG",
           bottom: first.high,
           top: third.low,
           index: i,
@@ -287,10 +463,10 @@ function findFVG(candles, direction, afterIndex) {
       }
     }
 
-    if (direction === "SELL") {
+    if (side === "SELL") {
       if (third.high < first.low) {
-        found.push({
-          type: "BEARISH",
+        result.push({
+          type: "BEARISH FVG",
           bottom: third.high,
           top: first.low,
           index: i,
@@ -300,14 +476,19 @@ function findFVG(candles, direction, afterIndex) {
     }
   }
 
-  return found;
+  return result;
 }
 
-// ----------------------------------
+// =====================================
 // STRONG REJECTION CANDLE
-// ----------------------------------
+// =====================================
 
-function isStrongRejection(c, direction) {
+function isStrongRejection(candles, index, side) {
+  if (index < 1) return false;
+
+  const c = candles[index];
+  const previous = candles[index - 1];
+
   const body = Math.abs(c.close - c.open);
   const range = c.high - c.low;
 
@@ -322,188 +503,218 @@ function isStrongRejection(c, direction) {
   const closePosition =
     (c.close - c.low) / range;
 
-  const bullish =
+  const bodyRatio = body / range;
+
+  const bullishWick =
     c.close > c.open &&
-    (
-      lowerWick >= body * 1.3 ||
-      closePosition >= 0.75
-    );
+    lowerWick >= body * 1.2 &&
+    closePosition >= 0.60;
 
-  const bearish =
+  const bearishWick =
     c.close < c.open &&
-    (
-      upperWick >= body * 1.3 ||
-      closePosition <= 0.25
+    upperWick >= body * 1.2 &&
+    closePosition <= 0.40;
+
+  const bullishEngulfing =
+    c.close > c.open &&
+    previous.close < previous.open &&
+    c.close >= previous.open &&
+    c.open <= previous.close;
+
+  const bearishEngulfing =
+    c.close < c.open &&
+    previous.close > previous.open &&
+    c.close <= previous.open &&
+    c.open >= previous.close;
+
+  const bullishStrongClose =
+    c.close > c.open &&
+    bodyRatio >= 0.70 &&
+    closePosition >= 0.80;
+
+  const bearishStrongClose =
+    c.close < c.open &&
+    bodyRatio >= 0.70 &&
+    closePosition <= 0.20;
+
+  if (side === "BUY") {
+    return (
+      bullishWick ||
+      bullishEngulfing ||
+      bullishStrongClose
     );
-
-  return direction === "BUY" ? bullish : bearish;
-}
-
-// ----------------------------------
-// CHOCH / BOS CONFIRMATION
-// ----------------------------------
-
-function structureConfirmation(
-  candles,
-  pivots,
-  sweep,
-  direction
-) {
-  if (!sweep) return false;
-
-  const relevantHighs = pivots.highs.filter(
-    p => p.index < sweep.index
-  );
-
-  const relevantLows = pivots.lows.filter(
-    p => p.index < sweep.index
-  );
-
-  const lastHigh = relevantHighs.at(-1);
-  const lastLow = relevantLows.at(-1);
-
-  if (direction === "BUY" && !lastHigh) return false;
-  if (direction === "SELL" && !lastLow) return false;
-
-  for (
-    let i = sweep.index + 1;
-    i < candles.length - 1;
-    i++
-  ) {
-    const c = candles[i];
-
-    if (
-      direction === "BUY" &&
-      c.close > lastHigh.price &&
-      isDisplacement(candles, i, "BUY")
-    ) return true;
-
-    if (
-      direction === "SELL" &&
-      c.close < lastLow.price &&
-      isDisplacement(candles, i, "SELL")
-    ) return true;
   }
 
-  return false;
+  return (
+    bearishWick ||
+    bearishEngulfing ||
+    bearishStrongClose
+  );
 }
 
-// ----------------------------------
+// =====================================
+// FVG RETEST
+// =====================================
+
+function findRetestedFVG(candles, fvgs, side) {
+  const lastIndex = candles.length - 1;
+  const last = candles[lastIndex];
+
+  for (const fvg of fvgs.slice().reverse()) {
+    // FVG must be formed before rejection candle
+    if (lastIndex <= fvg.index) continue;
+
+    // Ignore old FVGs
+    if (lastIndex - fvg.index > 12) continue;
+
+    const touched =
+      last.low <= fvg.top &&
+      last.high >= fvg.bottom;
+
+    if (!touched) continue;
+
+    if (
+      side === "BUY" &&
+      last.close < fvg.bottom
+    ) continue;
+
+    if (
+      side === "SELL" &&
+      last.close > fvg.top
+    ) continue;
+
+    if (
+      isStrongRejection(candles, lastIndex, side)
+    ) {
+      return fvg;
+    }
+  }
+
+  return null;
+}
+
+// =====================================
 // COMPLETE SMC ANALYSIS
-// ----------------------------------
+// =====================================
 
 function analyseSMC(pair, rawCandles) {
-  const candleBoundary =
-    Math.floor(Date.now() / 300000) * 300000;
-
-  // Ignore currently forming candle
-  const candles = rawCandles.filter(
-    c => c.time < candleBoundary
-  );
+  const candles = getClosedCandles(rawCandles);
 
   if (candles.length < 60) return null;
 
-  const n = candles.length;
-  const last = candles[n - 1];
+  const lastIndex = candles.length - 1;
+  const last = candles[lastIndex];
 
   const pivots = findPivots(candles);
-  const sweeps = findSweep(candles);
 
-  const setups = [];
+  const sweeps = findSweeps(candles);
 
-  for (const direction of ["BUY", "SELL"]) {
+  const candidates = [];
+
+  for (const side of ["BUY", "SELL"]) {
     const sweep =
-      direction === "BUY"
+      side === "BUY"
         ? sweeps.bullish
         : sweeps.bearish;
 
     if (!sweep) continue;
 
-    const displacementIndex = candles.findIndex(
-      (c, i) =>
-        i > sweep.index &&
-        i < n - 1 &&
-        isDisplacement(candles, i, direction)
-    );
-
-    if (displacementIndex === -1) continue;
-
-    const structureOK = structureConfirmation(
+    const structure = findStructureBreak(
       candles,
       pivots,
       sweep,
-      direction
+      side
     );
 
-    if (!structureOK) continue;
+    if (!structure) continue;
 
-    const fvgs = findFVG(
+    const fvgs = findFVGs(
       candles,
-      direction,
-      Math.max(sweep.index, displacementIndex - 1)
+      side,
+      structure.index
     );
 
-    const fvg = fvgs
-      .filter(z => z.index < n - 1)
-      .at(-1);
+    const fvg = findRetestedFVG(
+      candles,
+      fvgs,
+      side
+    );
 
     if (!fvg) continue;
 
-    // FVG must be retested by the last closed candle
-    const intersects =
-      last.low <= fvg.top &&
-      last.high >= fvg.bottom;
-
-    if (!intersects) continue;
-
-    if (!isStrongRejection(last, direction)) continue;
-
     const entry = last.close;
 
-    const sl = direction === "BUY"
-      ? Math.min(sweep.price, last.low) * 0.999
-      : Math.max(sweep.price, last.high) * 1.001;
+    const stopLoss = side === "BUY"
+      ? sweep.price * 0.999
+      : sweep.price * 1.001;
 
-    const risk = Math.abs(entry - sl);
+    const risk = Math.abs(entry - stopLoss);
 
-    if (!risk || entry <= 0) continue;
+    if (
+      !risk ||
+      entry <= 0 ||
+      stopLoss <= 0
+    ) continue;
 
-    const tp = direction === "BUY"
+    const target = side === "BUY"
       ? entry + risk * 2
       : entry - risk * 2;
 
-    setups.push({
+    if (target <= 0) continue;
+
+    candidates.push({
       pair,
-      side: direction,
-      entry: Number(entry.toPrecision(8)),
-      stopLoss: Number(sl.toPrecision(8)),
-      target: Number(tp.toPrecision(8)),
+      side,
+      entry: Number(entry.toPrecision(10)),
+      stopLoss: Number(stopLoss.toPrecision(10)),
+      target: Number(target.toPrecision(10)),
       riskReward: "1:2",
-      fvg: {
-        bottom: fvg.bottom,
-        top: fvg.top
-      },
+
+      structure: structure.type,
+
+      marketStructure: getTrend(pivots),
+
+      liquidity: side === "BUY"
+        ? "SELL SIDE LIQUIDITY SWEEP"
+        : "BUY SIDE LIQUIDITY SWEEP",
+
       sweepPrice: sweep.price,
-      candleTime: last.time,
+
+      fvg: {
+        type: fvg.type,
+        bottom: Number(fvg.bottom.toPrecision(10)),
+        top: Number(fvg.top.toPrecision(10))
+      },
+
       confirmation: "FVG + STRONG REJECTION",
-      structure: direction === "BUY"
-        ? "BULLISH CHOCH/BOS"
-        : "BEARISH CHOCH/BOS"
+
+      candleTime: last.time
     });
   }
 
-  return setups[0] || null;
+  if (!candidates.length) return null;
+
+  candidates.sort(
+    (a, b) => b.candleTime - a.candleTime
+  );
+
+  return candidates[0];
 }
 
-// ----------------------------------
-// TELEGRAM NOTIFICATION
-// ----------------------------------
+// =====================================
+// TELEGRAM NOTIFICATIONS
+// =====================================
 
 async function sendTelegram(signal) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
 
-  if (!token || !chatId) return;
+  if (!token || !chatId) {
+    return {
+      sent: false,
+      reason: "Telegram credentials missing"
+    };
+  }
 
   const emoji =
     signal.side === "BUY" ? "🟢" : "🔴";
@@ -512,6 +723,7 @@ async function sendTelegram(signal) {
 ${emoji} SMC ${signal.side} SIGNAL
 
 Coin: ${signal.pair}
+Exchange: CoinDCX Futures
 Timeframe: 5 Minutes
 
 Entry: ${signal.entry}
@@ -520,15 +732,15 @@ Target: ${signal.target}
 
 Risk Reward: ${signal.riskReward}
 
-Confirmation:
-${signal.confirmation}
-
-Structure:
-${signal.structure}
+Liquidity: ${signal.liquidity}
+Structure: ${signal.structure}
 
 FVG: ${signal.fvg.bottom} - ${signal.fvg.top}
 
-Scanner: UD CoinDCX SMC
+Confirmation:
+FVG + Strong Rejection Candle
+
+Scanner: UD CoinDCX SMC Auto Scanner
 `;
 
   try {
@@ -539,17 +751,22 @@ Scanner: UD CoinDCX SMC
         text: message
       }
     );
+
+    return { sent: true };
+
   } catch (error) {
     console.error(
-      "Telegram error:",
+      "Telegram notification error:",
       error.message
     );
+
+    return { sent: false };
   }
 }
 
-// ----------------------------------
-// SAVE NEW SIGNAL
-// ----------------------------------
+// =====================================
+// SIGNAL STORAGE + DUPLICATE PROTECTION
+// =====================================
 
 async function saveSignal(signal) {
   const key = [
@@ -560,28 +777,31 @@ async function saveSignal(signal) {
     signal.fvg.top
   ].join("_");
 
-  if (lastSignalKeys.has(key)) return;
+  if (seenSignals.has(key)) return false;
 
-  lastSignalKeys.add(key);
+  seenSignals.add(key);
 
   signal.id = key;
   signal.createdAt = new Date().toISOString();
 
   signals.unshift(signal);
+
   signals = signals.slice(0, 500);
 
   scanStatus.signalCount = signals.length;
 
   console.log(
-    `NEW ${signal.side}: ${signal.pair}`
+    `NEW ${signal.side} SIGNAL: ${signal.pair}`
   );
 
   await sendTelegram(signal);
+
+  return true;
 }
 
-// ----------------------------------
-// CONCURRENT PAIR SCANNING
-// ----------------------------------
+// =====================================
+// PAIR SCANNING WORKERS
+// =====================================
 
 async function scanPairs(pairs) {
   let index = 0;
@@ -602,47 +822,51 @@ async function scanPairs(pairs) {
         if (signal) {
           await saveSignal(signal);
         }
+
       } catch (error) {
         scanStatus.errors++;
+
         console.error(
-          `Scan error ${pair}:`,
-          error.message
+          `Pair error ${pair}: ${error.message}`
         );
       }
 
       scanStatus.scanned++;
-
-      // Small delay to reduce API pressure
-      await sleep(100);
     }
   }
 
+  const workerCount = Math.min(
+    CONCURRENCY,
+    pairs.length
+  );
+
   await Promise.all(
     Array.from(
-      { length: CONCURRENCY },
+      { length: workerCount },
       () => worker()
     )
   );
 }
 
-// ----------------------------------
-// MAIN SCAN ENGINE
-// ----------------------------------
+// =====================================
+// MAIN SCANNER
+// =====================================
 
 async function runScanner() {
-  if (isScanning) {
-    console.log("Previous scan still running.");
-    return;
-  }
+  if (isScanning) return;
 
   isScanning = true;
+
   scanStatus.running = true;
   scanStatus.scanned = 0;
   scanStatus.errors = 0;
+  scanStatus.message = "Scanning CoinDCX Futures";
 
   const started = Date.now();
 
-  console.log("SMC SCAN STARTED");
+  console.log("=================================");
+  console.log("SMC SCANNER STARTED");
+  console.log(new Date().toISOString());
 
   try {
     const pairs = await getPairs();
@@ -650,48 +874,64 @@ async function runScanner() {
     scanStatus.totalPairs = pairs.length;
 
     console.log(
-      `Active USDT Futures pairs: ${pairs.length}`
+      `Total USDT Futures pairs: ${pairs.length}`
     );
 
     await scanPairs(pairs);
 
     scanStatus.lastScan = new Date().toISOString();
 
-    console.log(
-      `SCAN COMPLETE: ${scanStatus.scanned}/${pairs.length}`
-    );
+    scanStatus.message = "Scan completed";
 
   } catch (error) {
-    console.error("Main scanner error:", error.message);
-  } finally {
-    isScanning = false;
-    scanStatus.running = false;
+    scanStatus.message = error.message;
 
-    const elapsed = Date.now() - started;
+    console.error(
+      "Scanner error:",
+      error.message
+    );
+
+  } finally {
+    scanStatus.running = false;
+    isScanning = false;
+
+    scanStatus.duration = Math.round(
+      (Date.now() - started) / 1000
+    );
 
     console.log(
-      `Scan duration: ${Math.round(elapsed / 1000)} seconds`
+      `Scanned ${scanStatus.scanned}/${scanStatus.totalPairs}`
+    );
+
+    console.log(
+      `Duration: ${scanStatus.duration} seconds`
+    );
+
+    console.log("SMC SCAN FINISHED");
+
+    // Schedule next scan 60 seconds after completion
+    nextScanAt = Date.now() + SCAN_INTERVAL;
+
+    if (scanTimer) clearTimeout(scanTimer);
+
+    scanTimer = setTimeout(
+      runScanner,
+      SCAN_INTERVAL
     );
   }
 }
 
-// ----------------------------------
+// =====================================
 // API ROUTES
-// ----------------------------------
-
-app.get("/", (req, res) => {
-  res.json({
-    name: "UD CoinDCX SMC Auto Scanner",
-    status: "ONLINE",
-    timeframe: "5m",
-    interval: "60 seconds"
-  });
-});
+// =====================================
 
 app.get("/api/health", (req, res) => {
   res.json({
-    status: "OK",
-    time: new Date().toISOString()
+    status: "ONLINE",
+    exchange: "CoinDCX",
+    strategy: "SMC FVG Rejection",
+    timeframe: "5m",
+    timestamp: new Date().toISOString()
   });
 });
 
@@ -699,9 +939,10 @@ app.get("/api/status", (req, res) => {
   res.json({
     ...scanStatus,
     running: isScanning,
-    nextScan: isScanning
-      ? null
-      : new Date(Date.now() + INTERVAL).toISOString()
+
+    nextScan: nextScanAt
+      ? new Date(nextScanAt).toISOString()
+      : null
   });
 });
 
@@ -720,6 +961,7 @@ app.get("/api/pairs", async (req, res) => {
       total: pairs.length,
       pairs
     });
+
   } catch (error) {
     res.status(500).json({
       error: error.message
@@ -727,10 +969,10 @@ app.get("/api/pairs", async (req, res) => {
   }
 });
 
-app.post("/api/scan", async (req, res) => {
+app.post("/api/scan", (req, res) => {
   if (isScanning) {
     return res.status(409).json({
-      message: "Scanner is already running"
+      message: "Scanner already running"
     });
   }
 
@@ -741,22 +983,56 @@ app.post("/api/scan", async (req, res) => {
   });
 });
 
-// ----------------------------------
-// SERVER START
-// ----------------------------------
+// =====================================
+// ROOT / DASHBOARD
+// =====================================
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `SMC SERVER RUNNING ON PORT ${PORT}`
+app.get("/", (req, res) => {
+  res.sendFile(
+    path.join(__dirname, "public", "index.html")
   );
+});
 
-  // First scan immediately
+// =====================================
+// SERVER START
+// =====================================
+
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log("---------------------------------");
+  console.log("UD COINDCX SMC AUTO SCANNER");
+  console.log("SERVER ONLINE");
+  console.log(`PORT: ${PORT}`);
+  console.log("TIMEFRAME: 5 MINUTES");
+  console.log("SCAN INTERVAL: 60 SECONDS");
+  console.log("---------------------------------");
+
+  // Start first scan immediately
   runScanner();
+});
 
-  // Automatic 60-second scanning
-  setInterval(() => {
-    if (!isScanning) {
-      runScanner();
-    }
-  }, INTERVAL);
+// =====================================
+// SAFE SHUTDOWN
+// =====================================
+
+function shutdown() {
+  console.log("Shutting down scanner...");
+
+  if (scanTimer) clearTimeout(scanTimer);
+
+  server.close(() => {
+    process.exit(0);
+  });
+
+  setTimeout(() => process.exit(1), 10000);
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+process.on("unhandledRejection", error => {
+  console.error("Unhandled rejection:", error);
+});
+
+process.on("uncaughtException", error => {
+  console.error("Uncaught exception:", error);
 });
